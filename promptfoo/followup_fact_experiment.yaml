@@ -1,0 +1,152 @@
+# yaml-language-server: $schema=https://promptfoo.dev/config-schema.json
+
+description: >
+  Follow-up question experiment: Does answering FETCH's generated follow-up
+  questions improve classification accuracy?
+
+  For each scenario:
+  - Step 1: Classify the opening query (ambiguous)
+  - Step 2: If any follow-up question matches the hidden fact, provide the
+    hidden fact as an answer and re-classify
+  - Measure: initial accuracy, question coverage, final accuracy
+
+tags:
+  suite: followup_fact_experiment
+
+prompts:
+  - "{{opening_query}}"
+
+tests: file://individual_facts/classification_flip_scenarios.csv
+
+providers:
+  - id: file://two_step_followup_provider.py
+    label: two-step-followup
+    config:
+      enabled_providers: ["gpt-5", "gemini", "mistral", "keyword", "spot"]
+      decision_mode: "vote"
+      taxonomy_name: "default"
+      cache_enabled: true
+      cache_dir: "../cache"
+      semantic_merge_model: "gpt-5"
+      match_model: "gpt-4.1"
+
+defaultTest:
+  assert:
+    # Parse and validate JSON output
+    - type: javascript
+      metric: valid_json
+      value: |
+        try {
+          let raw = context?.providerResponse?.metadata?.raw_json ?? output;
+          if (typeof raw === 'string') {
+            const m = raw.match(/<!-- RAW_JSON:(.+?)-->/s);
+            if (m) raw = m[1];
+          }
+          const data = typeof raw === 'string' ? JSON.parse(raw) : raw;
+          return { pass: !!data && !data.error, score: data.error ? 0 : 1,
+                   reason: data.error ? `Error: ${data.error}` : 'Valid JSON with no error' };
+        } catch(e) {
+          return { pass: false, score: 0, reason: 'JSON parse failed: ' + e.message };
+        }
+
+    # Initial classification correctness
+    - type: javascript
+      metric: initial_correct
+      value: |
+        try {
+          let raw = context?.providerResponse?.metadata?.raw_json ?? output;
+          if (typeof raw === 'string') {
+            const m = raw.match(/<!-- RAW_JSON:(.+?)-->/s);
+            if (m) raw = m[1];
+          }
+          const data = typeof raw === 'string' ? JSON.parse(raw) : raw;
+          const correct = !!data.initial_category_correct;
+          return {
+            pass: correct,
+            score: correct ? 1 : 0,
+            reason: correct
+              ? `Initial label '${data.initial_top_label}' matches expected '${context.vars.initial_category}'`
+              : `Initial label '${data.initial_top_label}' did NOT match expected '${context.vars.initial_category}'`
+          };
+        } catch(e) {
+          return { pass: false, score: 0, reason: 'Parse error: ' + e.message };
+        }
+
+    # Follow-up question coverage (did FETCH ask a relevant question?)
+    - type: javascript
+      metric: question_coverage
+      value: |
+        try {
+          let raw = context?.providerResponse?.metadata?.raw_json ?? output;
+          if (typeof raw === 'string') {
+            const m = raw.match(/<!-- RAW_JSON:(.+?)-->/s);
+            if (m) raw = m[1];
+          }
+          const data = typeof raw === 'string' ? JSON.parse(raw) : raw;
+          const matched = !!data.question_matched;
+          const nQuestions = (data.follow_up_questions || []).length;
+          return {
+            pass: matched,
+            score: matched ? 1 : 0,
+            reason: matched
+              ? `Question matched: "${data.matched_question}"`
+              : `No relevant question found among ${nQuestions} question(s) for fact: "${(data.hidden_fact||'').slice(0,80)}"`
+          };
+        } catch(e) {
+          return { pass: false, score: 0, reason: 'Parse error: ' + e.message };
+        }
+
+    # Final classification correctness (only meaningful when question was matched)
+    - type: javascript
+      metric: final_correct_when_matched
+      value: |
+        try {
+          let raw = context?.providerResponse?.metadata?.raw_json ?? output;
+          if (typeof raw === 'string') {
+            const m = raw.match(/<!-- RAW_JSON:(.+?)-->/s);
+            if (m) raw = m[1];
+          }
+          const data = typeof raw === 'string' ? JSON.parse(raw) : raw;
+          if (!data.question_matched) {
+            // Not applicable - skip with a neutral passing score
+            return { pass: true, score: null, reason: 'N/A: no matching question was generated' };
+          }
+          const correct = !!data.final_category_correct;
+          return {
+            pass: correct,
+            score: correct ? 1 : 0,
+            reason: correct
+              ? `Final label '${data.final_top_label}' matches '${context.vars.final_category}'`
+              : `Final label '${data.final_top_label}' did NOT match '${context.vars.final_category}' after providing fact`
+          };
+        } catch(e) {
+          return { pass: false, score: 0, reason: 'Parse error: ' + e.message };
+        }
+
+    # Classification improvement: did providing the fact CHANGE the top-level category?
+    - type: javascript
+      metric: classification_changed
+      value: |
+        try {
+          let raw = context?.providerResponse?.metadata?.raw_json ?? output;
+          if (typeof raw === 'string') {
+            const m = raw.match(/<!-- RAW_JSON:(.+?)-->/s);
+            if (m) raw = m[1];
+          }
+          const data = typeof raw === 'string' ? JSON.parse(raw) : raw;
+          if (!data.question_matched || !data.final_top_label) {
+            return { pass: true, score: null, reason: 'N/A: no follow-up was provided' };
+          }
+          const initialTop = (data.initial_top_label || '').split(' > ')[0].toLowerCase().trim();
+          const finalTop = (data.final_top_label || '').split(' > ')[0].toLowerCase().trim();
+          const changed = initialTop !== finalTop;
+          return {
+            pass: true,  // this is informational, not a pass/fail
+            score: changed ? 1 : 0,
+            reason: changed
+              ? `Classification changed: '${data.initial_top_label}' → '${data.final_top_label}'`
+              : `Classification unchanged at top level: '${data.initial_top_label}'`
+          };
+        } catch(e) {
+          return { pass: true, score: 0, reason: 'Parse error: ' + e.message };
+        }
